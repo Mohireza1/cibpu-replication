@@ -1,0 +1,266 @@
+diff --git a/src/cpu/o3/comm.hh b/src/cpu/o3/comm.hh
+index 192f73da2e..43cd9cddd4 100644
+--- a/src/cpu/o3/comm.hh
++++ b/src/cpu/o3/comm.hh
+@@ -61,7 +61,7 @@ namespace o3
+ /** Struct that defines the information passed from fetch to decode. */
+ struct FetchStruct
+ {
+-    int size;
++    int size = 0;
+ 
+     DynInstPtr insts[MaxWidth];
+     Fault fetchFault;
+@@ -72,7 +72,7 @@ struct FetchStruct
+ /** Struct that defines the information passed from decode to rename. */
+ struct DecodeStruct
+ {
+-    int size;
++    int size = 0;
+ 
+     DynInstPtr insts[MaxWidth];
+ };
+@@ -80,7 +80,7 @@ struct DecodeStruct
+ /** Struct that defines the information passed from rename to IEW. */
+ struct RenameStruct
+ {
+-    int size;
++    int size = 0;
+ 
+     DynInstPtr insts[MaxWidth];
+ };
+@@ -88,7 +88,7 @@ struct RenameStruct
+ /** Struct that defines the information passed from IEW to commit. */
+ struct IEWStruct
+ {
+-    int size;
++    int size = 0;
+ 
+     DynInstPtr insts[MaxWidth];
+     DynInstPtr mispredictInst[MaxThreads];
+@@ -104,7 +104,7 @@ struct IEWStruct
+ 
+ struct IssueStruct
+ {
+-    int size;
++    int size = 0;
+ 
+     DynInstPtr insts[MaxWidth];
+ };
+diff --git a/src/cpu/pred/BranchPredictor.py b/src/cpu/pred/BranchPredictor.py
+index 956153a972..38e08d777f 100644
+--- a/src/cpu/pred/BranchPredictor.py
++++ b/src/cpu/pred/BranchPredictor.py
+@@ -200,6 +200,9 @@ class BranchPredictor(SimObject):
+     type = "BranchPredictor"
+     cxx_class = "gem5::branch_prediction::BPredUnit"
+     cxx_header = "cpu/pred/bpred_unit.hh"
++    cxx_exports = [
++        PyBindMethod("flush"),
++    ]
+ 
+     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
+     instShiftAmt = Param.Unsigned(
+diff --git a/src/cpu/pred/bpred_unit.cc b/src/cpu/pred/bpred_unit.cc
+index db485a7409..b4dc6a96bb 100644
+--- a/src/cpu/pred/bpred_unit.cc
++++ b/src/cpu/pred/bpred_unit.cc
+@@ -646,6 +646,23 @@ BPredUnit::dump()
+     }
+ }
+ 
++void
++BPredUnit::flush()
++{
++    if (btb) {
++        btb->memInvalidate();
++    }
++    if (ras) {
++        ras->reset();
++    }
++    if (cPred) {
++        cPred->flush();
++    }
++    if (iPred) {
++        iPred->reset();
++    }
++}
++
+ 
+ BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
+     : statistics::Group(bp),
+diff --git a/src/cpu/pred/bpred_unit.hh b/src/cpu/pred/bpred_unit.hh
+index df4a0cb413..3a1004d7db 100644
+--- a/src/cpu/pred/bpred_unit.hh
++++ b/src/cpu/pred/bpred_unit.hh
+@@ -201,6 +201,9 @@ class BPredUnit : public SimObject
+ 
+     void dump();
+ 
++    /** Flushes the branch predictor state */
++    void flush();
++
+     /** Branch Predictor Unit (BPU) history object `PredictorHistory`
+      * This class holds all information needed to manage the speculative
+      * state of a in-flight branch prediction.
+diff --git a/src/cpu/pred/conditional.hh b/src/cpu/pred/conditional.hh
+index 4737dce37d..86fe42f32f 100644
+--- a/src/cpu/pred/conditional.hh
++++ b/src/cpu/pred/conditional.hh
+@@ -137,6 +137,11 @@ class ConditionalPredictor : public SimObject
+      */
+     virtual void branchPlaceholder(ThreadID tid, Addr pc,
+                                    bool uncond, void * &bp_history);
++
++    /**
++     * Flushes the state of the conditional predictor.
++     */
++    virtual void flush() {}
+   protected:
+ 
+     /** Number of bits to shift instructions by for predictor addresses. */
+diff --git a/src/cpu/pred/loop_predictor.cc b/src/cpu/pred/loop_predictor.cc
+index 7ef3107738..41495be117 100644
+--- a/src/cpu/pred/loop_predictor.cc
++++ b/src/cpu/pred/loop_predictor.cc
+@@ -93,6 +93,21 @@ LoopPredictor::init()
+     ltable = new LoopEntry[1ULL << logSizeLoopPred];
+ }
+ 
++void
++LoopPredictor::flush()
++{
++    loopUseCounter = -1;
++    for (int i = 0; i < (1ULL << logSizeLoopPred); i++) {
++        ltable[i].numIter = 0;
++        ltable[i].currentIter = 0;
++        ltable[i].currentIterSpec = 0;
++        ltable[i].confidence = 0;
++        ltable[i].tag = 0;
++        ltable[i].age = 0;
++        ltable[i].dir = 0;
++    }
++}
++
+ LoopPredictor::BranchInfo*
+ LoopPredictor::makeBranchInfo()
+ {
+diff --git a/src/cpu/pred/loop_predictor.hh b/src/cpu/pred/loop_predictor.hh
+index c92c2e78f4..f68c07773e 100644
+--- a/src/cpu/pred/loop_predictor.hh
++++ b/src/cpu/pred/loop_predictor.hh
+@@ -273,6 +273,8 @@ class LoopPredictor : public SimObject
+      */
+     void init() override;
+ 
++    void flush();
++
+     LoopPredictor(const LoopPredictorParams &p);
+ 
+     size_t getSizeInBits() const;
+diff --git a/src/cpu/pred/ltage.hh b/src/cpu/pred/ltage.hh
+index 91b61978a9..864f7bce3c 100644
+--- a/src/cpu/pred/ltage.hh
++++ b/src/cpu/pred/ltage.hh
+@@ -89,6 +89,13 @@ class LTAGE : public TAGE
+                            bool uncond, void * &bp_history) override;
+     void init() override;
+ 
++    void flush() override {
++        TAGE::flush();
++        if (loopPredictor) {
++            loopPredictor->flush();
++        }
++    }
++
+   protected:
+     /** The loop predictor object */
+     LoopPredictor *loopPredictor;
+diff --git a/src/cpu/pred/tage.hh b/src/cpu/pred/tage.hh
+index 6c5a376ffb..4d9625594f 100644
+--- a/src/cpu/pred/tage.hh
++++ b/src/cpu/pred/tage.hh
+@@ -113,6 +113,12 @@ class TAGE: public ConditionalPredictor
+     void squash(ThreadID tid, void * &bp_history) override;
+     void branchPlaceholder(ThreadID tid, Addr pc,
+                            bool uncond, void * &bp_history) override;
++
++    void flush() override {
++        if (tage) {
++            tage->flush();
++        }
++    }
+ };
+ 
+ } // namespace branch_prediction
+diff --git a/src/cpu/pred/tage_base.cc b/src/cpu/pred/tage_base.cc
+index 17e713a8a1..662043848a 100644
+--- a/src/cpu/pred/tage_base.cc
++++ b/src/cpu/pred/tage_base.cc
+@@ -162,6 +162,31 @@ TAGEBase::initFoldedHistories(ThreadHistory & history)
+     }
+ }
+ 
++void
++TAGEBase::flush()
++{
++    tCounter = initialTCounterValue;
++
++    for (auto& history : threadHistory) {
++        history.pathHist = 0;
++        history.nonSpecPathHist = 0;
++        std::fill(history.globalHist.begin(), history.globalHist.end(), 0);
++        history.ptGhist = 0;
++        initFoldedHistories(history);
++    }
++
++    std::fill(btablePrediction.begin(), btablePrediction.end(), false);
++    std::fill(btableHysteresis.begin(), btableHysteresis.end(), true);
++
++    for (int i = 1; i <= nHistoryTables; i++) {
++        for (int j = 0; j < (1 << logTagTableSizes[i]); j++) {
++            gtable[i][j].ctr = 0;
++            gtable[i][j].tag = 0;
++            gtable[i][j].u = 0;
++        }
++    }
++}
++
+ void
+ TAGEBase::buildTageTables()
+ {
+diff --git a/src/cpu/pred/tage_base.hh b/src/cpu/pred/tage_base.hh
+index 872ee0a4c4..d620d612fe 100644
+--- a/src/cpu/pred/tage_base.hh
++++ b/src/cpu/pred/tage_base.hh
+@@ -69,6 +69,8 @@ class TAGEBase : public SimObject
+     TAGEBase(const TAGEBaseParams &p);
+     void init() override;
+ 
++    virtual void flush();
++
+   protected:
+     // Prediction Structures
+ 
+diff --git a/src/cpu/timebuf.hh b/src/cpu/timebuf.hh
+index 9810286c05..9d8f02b284 100644
+--- a/src/cpu/timebuf.hh
++++ b/src/cpu/timebuf.hh
+@@ -146,7 +146,7 @@ class TimeBuffer
+         for (unsigned i = 0; i < size; i++) {
+             index[i] = ptr;
+             std::memset(ptr, 0, sizeof(T));
+-            new (ptr) T;
++            new (ptr) T();
+             ptr += sizeof(T);
+         }
+ 
+@@ -186,7 +186,7 @@ class TimeBuffer
+             ptr -= size;
+         (reinterpret_cast<T *>(index[ptr]))->~T();
+         std::memset(index[ptr], 0, sizeof(T));
+-        new (index[ptr]) T;
++        new (index[ptr]) T();
+     }
+ 
+   protected:
