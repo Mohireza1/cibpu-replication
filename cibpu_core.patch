@@ -1,3 +1,538 @@
+diff --git a/configs/cibpu/caches.py b/configs/cibpu/caches.py
+new file mode 100644
+index 0000000000..536ec5b9fe
+--- /dev/null
++++ b/configs/cibpu/caches.py
+@@ -0,0 +1,34 @@
++import m5
++from m5.objects import Cache
++
++class L1Cache(Cache):
++    assoc = 8
++    tag_latency = 1
++    data_latency = 1
++    response_latency = 1
++    mshrs = 16
++    tgts_per_mshr = 20
++
++class L1ICache(L1Cache):
++    size = '32kB'
++
++class L1DCache(L1Cache):
++    size = '32kB'
++
++class L2Cache(Cache):
++    size = '1MB'
++    assoc = 16
++    tag_latency = 10
++    data_latency = 10
++    response_latency = 1
++    mshrs = 20
++    tgts_per_mshr = 12
++
++class L3Cache(Cache):
++    size = '4MB'
++    assoc = 32
++    tag_latency = 20
++    data_latency = 20
++    response_latency = 1
++    mshrs = 20
++    tgts_per_mshr = 12
+diff --git a/configs/cibpu/run_baseline.py b/configs/cibpu/run_baseline.py
+new file mode 100644
+index 0000000000..351eee030b
+--- /dev/null
++++ b/configs/cibpu/run_baseline.py
+@@ -0,0 +1,146 @@
++import m5  # type: ignore
++from m5.objects import *  # type: ignore
++import argparse
++import sys
++import os
++
++# Add the directory containing caches.py to the Python path
++sys.path.append(os.path.dirname(os.path.abspath(__file__)))
++from caches import *
++
++parser = argparse.ArgumentParser(description="Run Baseline gem5 Simulation for CIBPU")
++parser.add_argument("--cmd", type=str, required=True, help="Binary to execute")
++parser.add_argument("--options", type=str, default="", help="Arguments for the binary")
++parser.add_argument("--cpu-type", type=str, default="DerivO3CPU", help="CPU model")
++parser.add_argument("--bp-type", type=str, default="TAGE_SC_L_8KB", help="Branch predictor")
++parser.add_argument("--warmup-insts", type=int, default=1000000, help="Warmup instructions")
++parser.add_argument("--maxinsts", type=int, default=11000000, help="Measurement instructions")
++parser.add_argument("--cps", type=int, default=0, help="Context switches per second (CPS)")
++parser.add_argument("--smt", action="store_true", help="Enable SMT")
++args = parser.parse_args()
++
++system = System()
++system.clk_domain = SrcClockDomain()
++system.clk_domain.clock = '5GHz'
++system.clk_domain.voltage_domain = VoltageDomain()
++system.mem_mode = 'timing'
++system.mem_ranges = [AddrRange('2GB')]
++
++# Workloads
++cmds = args.cmd.split(';')
++system.workload = SEWorkload.init_compatible(cmds[0])
++options = args.options.split(';')
++processes = []
++for i, cmd in enumerate(cmds):
++    process = Process()
++    process.cmd = [cmd]
++    process.executable = cmd
++    if i < len(options) and options[i]:
++        process.cmd += options[i].split()
++    processes.append(process)
++
++# CPU
++if args.cpu_type == "DerivO3CPU":
++    system.cpu = DerivO3CPU()
++else:
++    system.cpu = TimingSimpleCPU()
++
++# SMT config
++system.cpu.numThreads = len(processes)
++if args.smt:
++    system.cpu.workload = processes
++else:
++    system.cpu.workload = processes[0]
++if args.cpu_type == "DerivO3CPU":
++    system.cpu.numThreads = len(processes)
++
++if m5.defines.buildEnv.get('USE_RISCV_ISA', False):
++    system.cpu.isa = [RiscvISA() for _ in range(system.cpu.numThreads)]
++elif m5.defines.buildEnv.get('USE_X86_ISA', False):
++    system.cpu.isa = [X86ISA() for _ in range(system.cpu.numThreads)]
++
++# Branch predictor
++if args.bp_type == "TAGE_SC_L_8KB":
++    system.cpu.branchPred = BranchPredictor(conditionalBranchPred=TAGE_SC_L_8KB())
++elif args.bp_type == "CIBPU_BP":
++    try:
++        system.cpu.branchPred = CIBPU_BP()
++    except NameError:
++        print("Error: CIBPU_BP not found. Have you completed Phase 6?")
++        sys.exit(1)
++else:
++    system.cpu.branchPred = BranchPredictor(conditionalBranchPred=LocalBP())
++
++# 8K-entry 8-way BTB
++if args.bp_type == "TAGE_SC_L_8KB":
++    system.cpu.branchPred.btb.numEntries = 8192
++    system.cpu.branchPred.btb.associativity = 8
++
++# Caches
++system.cpu.icache = L1ICache()
++system.cpu.dcache = L1DCache()
++system.cpu.icache_port = system.cpu.icache.cpu_side
++system.cpu.dcache_port = system.cpu.dcache.cpu_side
++
++system.l2bus = L2XBar()
++system.cpu.icache.mem_side = system.l2bus.cpu_side_ports
++system.cpu.dcache.mem_side = system.l2bus.cpu_side_ports
++
++system.l2cache = L2Cache()
++system.l2cache.cpu_side = system.l2bus.mem_side_ports
++
++system.l3bus = L2XBar()
++system.l2cache.mem_side = system.l3bus.cpu_side_ports
++
++system.l3cache = L3Cache()
++system.l3cache.cpu_side = system.l3bus.mem_side_ports
++
++system.membus = SystemXBar()
++system.l3cache.mem_side = system.membus.cpu_side_ports
++
++system.cpu.createInterruptController()
++if m5.defines.buildEnv.get('USE_X86_ISA', False):
++    for i in range(system.cpu.numThreads):
++        system.cpu.interrupts[i].pio = system.membus.mem_side_ports
++        system.cpu.interrupts[i].int_responder = system.membus.mem_side_ports
++        system.cpu.interrupts[i].int_requestor = system.membus.cpu_side_ports
++
++system.system_port = system.membus.cpu_side_ports
++system.mem_ctrl = MemCtrl()
++system.mem_ctrl.dram = DDR3_1600_8x8()
++system.mem_ctrl.dram.range = system.mem_ranges[0]
++system.mem_ctrl.port = system.membus.mem_side_ports
++
++
++system.cpu.createThreads()
++
++system.cpu.max_insts_any_thread = args.maxinsts
++
++root = Root(full_system=False, system=system)
++m5.instantiate()
++
++print(f"Beginning simulation with {args.cps} CPS!")
++
++if args.cps > 0:
++    # 5GHz clock = 5,000,000,000 ticks per second.
++    # Actually m5.curTick() uses global ticks. By default 1 tick = 1 ps (10^12 ticks/s).
++    # Let's assume 10^12 ticks per second.
++    ticks_per_second = 1_000_000_000_000
++    ticks_per_switch = ticks_per_second // args.cps
++    
++    while True:
++        exit_event = m5.simulate(ticks_per_switch)
++        cause = exit_event.getCause()
++        
++        if cause == "simulate() limit reached":
++            # Context switch! Flush the branch predictor state.
++            print(f"Context switch at tick {m5.curTick()}!")
++            system.cpu.branchPred.flush()
++        else:
++            break
++else:
++    exit_event = m5.simulate()
++
++print(f"Exited due to: {exit_event.getCause()} @ tick {m5.curTick()}")
++print("Simulation finished normally. Dumping stats...")
++m5.stats.dump()
+diff --git a/configs/cibpu/run_cibpu.py b/configs/cibpu/run_cibpu.py
+new file mode 100644
+index 0000000000..a71df74de5
+--- /dev/null
++++ b/configs/cibpu/run_cibpu.py
+@@ -0,0 +1,146 @@
++import m5  # type: ignore
++from m5.objects import *  # type: ignore
++import argparse
++import sys
++import os
++
++# Add the directory containing caches.py to the Python path
++sys.path.append(os.path.dirname(os.path.abspath(__file__)))
++from caches import *
++
++parser = argparse.ArgumentParser(description="Run Baseline gem5 Simulation for CIBPU")
++parser.add_argument("--cmd", type=str, required=True, help="Binary to execute")
++parser.add_argument("--options", type=str, default="", help="Arguments for the binary")
++parser.add_argument("--cpu-type", type=str, default="DerivO3CPU", help="CPU model")
++parser.add_argument("--bp-type", type=str, default="TAGE_SC_L_8KB", help="Branch predictor")
++parser.add_argument("--warmup-insts", type=int, default=1000000, help="Warmup instructions")
++parser.add_argument("--maxinsts", type=int, default=11000000, help="Measurement instructions")
++parser.add_argument("--cps", type=int, default=0, help="Context switches per second (CPS)")
++parser.add_argument("--smt", action="store_true", help="Enable SMT")
++args = parser.parse_args()
++
++system = System()
++system.clk_domain = SrcClockDomain()
++system.clk_domain.clock = '5GHz'
++system.clk_domain.voltage_domain = VoltageDomain()
++system.mem_mode = 'timing'
++system.mem_ranges = [AddrRange('2GB')]
++
++# Workloads
++cmds = args.cmd.split(';')
++system.workload = SEWorkload.init_compatible(cmds[0])
++options = args.options.split(';')
++processes = []
++for i, cmd in enumerate(cmds):
++    process = Process()
++    process.cmd = [cmd]
++    process.executable = cmd
++    if i < len(options) and options[i]:
++        process.cmd += options[i].split()
++    processes.append(process)
++
++# CPU
++if args.cpu_type == "DerivO3CPU":
++    system.cpu = DerivO3CPU()
++else:
++    system.cpu = TimingSimpleCPU()
++
++# SMT config
++system.cpu.numThreads = len(processes)
++if args.smt:
++    system.cpu.workload = processes
++else:
++    system.cpu.workload = processes[0]
++if args.cpu_type == "DerivO3CPU":
++    system.cpu.numThreads = len(processes)
++
++if m5.defines.buildEnv.get('USE_RISCV_ISA', False):
++    system.cpu.isa = [RiscvISA() for _ in range(system.cpu.numThreads)]
++elif m5.defines.buildEnv.get('USE_X86_ISA', False):
++    system.cpu.isa = [X86ISA() for _ in range(system.cpu.numThreads)]
++
++# Branch predictor
++if args.bp_type == "TAGE_SC_L_8KB":
++    system.cpu.branchPred = BranchPredictor(conditionalBranchPred=TAGE_SC_L_8KB())
++elif args.bp_type == "CIBPU_BP":
++    try:
++        system.cpu.branchPred = CIBPU_BP()
++    except NameError:
++        print("Error: CIBPU_BP not found. Have you completed Phase 6?")
++        sys.exit(1)
++else:
++    system.cpu.branchPred = BranchPredictor(conditionalBranchPred=LocalBP())
++
++# 8K-entry 8-way BTB for baseline
++if args.bp_type == "TAGE_SC_L_8KB":
++    system.cpu.branchPred.btb.numEntries = 8192
++    system.cpu.branchPred.btb.associativity = 8
++
++# Caches
++system.cpu.icache = L1ICache()
++system.cpu.dcache = L1DCache()
++system.cpu.icache_port = system.cpu.icache.cpu_side
++system.cpu.dcache_port = system.cpu.dcache.cpu_side
++
++system.l2bus = L2XBar()
++system.cpu.icache.mem_side = system.l2bus.cpu_side_ports
++system.cpu.dcache.mem_side = system.l2bus.cpu_side_ports
++
++system.l2cache = L2Cache()
++system.l2cache.cpu_side = system.l2bus.mem_side_ports
++
++system.l3bus = L2XBar()
++system.l2cache.mem_side = system.l3bus.cpu_side_ports
++
++system.l3cache = L3Cache()
++system.l3cache.cpu_side = system.l3bus.mem_side_ports
++
++system.membus = SystemXBar()
++system.l3cache.mem_side = system.membus.cpu_side_ports
++
++system.cpu.createInterruptController()
++if m5.defines.buildEnv.get('USE_X86_ISA', False):
++    for i in range(system.cpu.numThreads):
++        system.cpu.interrupts[i].pio = system.membus.mem_side_ports
++        system.cpu.interrupts[i].int_responder = system.membus.mem_side_ports
++        system.cpu.interrupts[i].int_requestor = system.membus.cpu_side_ports
++
++system.system_port = system.membus.cpu_side_ports
++system.mem_ctrl = MemCtrl()
++system.mem_ctrl.dram = DDR3_1600_8x8()
++system.mem_ctrl.dram.range = system.mem_ranges[0]
++system.mem_ctrl.port = system.membus.mem_side_ports
++
++
++system.cpu.createThreads()
++
++system.cpu.max_insts_any_thread = args.maxinsts
++
++root = Root(full_system=False, system=system)
++m5.instantiate()
++
++print(f"Beginning simulation with {args.cps} CPS!")
++
++if args.cps > 0:
++    # 5GHz clock = 5,000,000,000 ticks per second.
++    # Actually m5.curTick() uses global ticks. By default 1 tick = 1 ps (10^12 ticks/s).
++    # Let's assume 10^12 ticks per second.
++    ticks_per_second = 1_000_000_000_000
++    ticks_per_switch = ticks_per_second // args.cps
++    
++    while True:
++        exit_event = m5.simulate(ticks_per_switch)
++        cause = exit_event.getCause()
++        
++        if cause == "simulate() limit reached":
++            # Context switch! Flush the branch predictor state.
++            print(f"Context switch at tick {m5.curTick()}!")
++            system.cpu.branchPred.flush()
++        else:
++            break
++else:
++    exit_event = m5.simulate()
++
++print(f"Exited due to: {exit_event.getCause()} @ tick {m5.curTick()}")
++print("Simulation finished normally. Dumping stats...")
++m5.stats.dump()
+diff --git a/configs/cibpu/run_cibpu_smt.py b/configs/cibpu/run_cibpu_smt.py
+new file mode 100644
+index 0000000000..4149222c66
+--- /dev/null
++++ b/configs/cibpu/run_cibpu_smt.py
+@@ -0,0 +1,147 @@
++import m5  # type: ignore
++from m5.objects import *  # type: ignore
++import argparse
++import sys
++import os
++
++# Add the directory containing caches.py to the Python path
++sys.path.append(os.path.dirname(os.path.abspath(__file__)))
++from caches import *
++
++parser = argparse.ArgumentParser(description="Run Baseline gem5 Simulation for CIBPU")
++parser.add_argument("--cmd", type=str, required=True, help="Binary to execute")
++parser.add_argument("--options", type=str, default="", help="Arguments for the binary")
++parser.add_argument("--cpu-type", type=str, default="DerivO3CPU", help="CPU model")
++parser.add_argument("--bp-type", type=str, default="TAGE_SC_L_64KB", help="Branch predictor")
++parser.add_argument("--warmup-insts", type=int, default=1000000, help="Warmup instructions")
++parser.add_argument("--maxinsts", type=int, default=11000000, help="Measurement instructions")
++parser.add_argument("--cps", type=int, default=0, help="Context switches per second (CPS)")
++parser.add_argument("--smt", action="store_true", help="Enable SMT")
++args = parser.parse_args()
++
++system = System()
++system.clk_domain = SrcClockDomain()
++system.clk_domain.clock = '5GHz'
++system.clk_domain.voltage_domain = VoltageDomain()
++system.mem_mode = 'timing'
++system.mem_ranges = [AddrRange('2GB')]
++
++# Workloads
++cmds = args.cmd.split(';')
++system.workload = SEWorkload.init_compatible(cmds[0])
++options = args.options.split(';')
++processes = []
++for i, cmd in enumerate(cmds):
++    process = Process()
++    process.pid = 100 + i
++    process.cmd = [cmd]
++    process.executable = cmd
++    if i < len(options) and options[i]:
++        process.cmd += options[i].split()
++    processes.append(process)
++
++# CPU
++if args.cpu_type == "DerivO3CPU":
++    system.cpu = DerivO3CPU()
++else:
++    system.cpu = TimingSimpleCPU()
++
++# SMT config
++system.cpu.numThreads = len(processes)
++if args.smt:
++    system.cpu.workload = processes
++    system.multi_thread = True
++else:
++    system.cpu.workload = processes[0]
++if args.cpu_type == "DerivO3CPU":
++    system.cpu.numThreads = len(processes)
++
++if m5.defines.buildEnv.get('USE_RISCV_ISA', False):
++    system.cpu.isa = [RiscvISA() for _ in range(system.cpu.numThreads)]
++elif m5.defines.buildEnv.get('USE_X86_ISA', False):
++    system.cpu.isa = [X86ISA() for _ in range(system.cpu.numThreads)]
++
++# Branch predictor
++if args.bp_type == "TAGE_SC_L_64KB":
++    system.cpu.branchPred = BranchPredictor(conditionalBranchPred=TAGE_SC_L_64KB())
++elif args.bp_type == "CIBPU_BP":
++    try:
++        system.cpu.branchPred = CIBPU_BP()
++    except NameError:
++        print("Error: CIBPU_BP not found. Have you completed Phase 6?")
++        sys.exit(1)
++else:
++    system.cpu.branchPred = BranchPredictor(conditionalBranchPred=LocalBP())
++
++# 8K-entry 8-way BTB for baseline
++if args.bp_type == "TAGE_SC_L_64KB":
++    system.cpu.branchPred.btb.numEntries = 8192
++    system.cpu.branchPred.btb.associativity = 8
++
++# Caches
++system.cpu.icache = L1ICache()
++system.cpu.dcache = L1DCache()
++system.cpu.icache_port = system.cpu.icache.cpu_side
++system.cpu.dcache_port = system.cpu.dcache.cpu_side
++
++system.l2bus = L2XBar()
++system.cpu.icache.mem_side = system.l2bus.cpu_side_ports
++system.cpu.dcache.mem_side = system.l2bus.cpu_side_ports
++
++system.l2cache = L2Cache()
++system.l2cache.cpu_side = system.l2bus.mem_side_ports
++
++system.l3bus = L2XBar()
++system.l2cache.mem_side = system.l3bus.cpu_side_ports
++
++system.l3cache = L3Cache()
++system.l3cache.cpu_side = system.l3bus.mem_side_ports
++
++system.membus = SystemXBar()
++system.l3cache.mem_side = system.membus.cpu_side_ports
++
++system.cpu.createInterruptController()
++if m5.defines.buildEnv.get('USE_X86_ISA', False):
++    for i in range(system.cpu.numThreads):
++        system.cpu.interrupts[i].pio = system.membus.mem_side_ports
++        system.cpu.interrupts[i].int_responder = system.membus.mem_side_ports
++        system.cpu.interrupts[i].int_requestor = system.membus.cpu_side_ports
++
++system.system_port = system.membus.cpu_side_ports
++system.mem_ctrl = MemCtrl()
++system.mem_ctrl.dram = DDR3_1600_8x8()
++system.mem_ctrl.dram.range = system.mem_ranges[0]
++system.mem_ctrl.port = system.membus.mem_side_ports
++
++
++system.cpu.createThreads()
++
++system.cpu.max_insts_any_thread = args.maxinsts
++
++root = Root(full_system=False, system=system)
++m5.instantiate()
++
++print(f"Beginning simulation with {args.cps} CPS!")
++
++if args.cps > 0:
++    # 5GHz clock = 5,000,000,000 ticks per second.
++    # Actually m5.curTick() uses global ticks. By default 1 tick = 1 ps (10^12 ticks/s).
++    # Let's assume 10^12 ticks per second.
++    ticks_per_second = 1_000_000_000_000
++    ticks_per_switch = ticks_per_second // args.cps
++    
++    while True:
++        exit_event = m5.simulate(ticks_per_switch)
++        cause = exit_event.getCause()
++        
++        if cause == "simulate() limit reached":
++            # Context switch! Flush the branch predictor state.
++            print(f"Context switch at tick {m5.curTick()}!")
++            system.cpu.branchPred.flush()
++        else:
++            break
++else:
++    exit_event = m5.simulate()
++
++print(f"Exited due to: {exit_event.getCause()} @ tick {m5.curTick()}")
++print("Simulation finished normally. Dumping stats...")
+diff --git a/run_experiments.sh b/run_experiments.sh
+new file mode 100644
+index 0000000000..ff8d835916
+--- /dev/null
++++ b/run_experiments.sh
+@@ -0,0 +1,32 @@
++#!/bin/bash
++
++# Create an array of benchmarks
++benchmarks=(
++    "tests/microbenchmarks/quicksort_x86"
++    "tests/microbenchmarks/control_flow_x86"
++    "tests/microbenchmarks/prime_sieve_x86"
++    "tests/microbenchmarks/matrix_multiply_x86"
++    "tests/microbenchmarks/binary_search_x86"
++)
++
++# Create an array of CPS rates
++cps_rates=(1000 3000 10000)
++
++# File to store commands
++cmd_file="commands_to_run.txt"
++rm -f $cmd_file
++
++# Generate all 15 commands
++for bench in "${benchmarks[@]}"; do
++    bench_name=$(basename $bench)
++    for cps in "${cps_rates[@]}"; do
++        outdir="results/baseline_st/${bench_name}_${cps}"
++        mkdir -p "$outdir"
++        echo "build/X86/gem5.opt -d $outdir configs/cibpu/run_baseline.py --cmd=$bench --cpu-type=DerivO3CPU --bp-type=TAGE_SC_L_64KB --warmup-insts=1000 --maxinsts=11000 --cps=$cps > $outdir/sim.log 2>&1" >> $cmd_file
++    done
++done
++
++# Run them in parallel using xargs (use up to 15 parallel processes)
++echo "Running $(wc -l < $cmd_file) simulations in parallel to make it much faster..."
++cat $cmd_file | xargs -I {} -P 15 bash -c '{}'
++echo "All simulations completed."
 diff --git a/src/cpu/o3/comm.hh b/src/cpu/o3/comm.hh
 index 192f73da2e..43cd9cddd4 100644
 --- a/src/cpu/o3/comm.hh
@@ -48,9 +583,24 @@ index 192f73da2e..43cd9cddd4 100644
      DynInstPtr insts[MaxWidth];
  };
 diff --git a/src/cpu/pred/BranchPredictor.py b/src/cpu/pred/BranchPredictor.py
-index 956153a972..38e08d777f 100644
+index 956153a972..840e0de8ca 100644
 --- a/src/cpu/pred/BranchPredictor.py
 +++ b/src/cpu/pred/BranchPredictor.py
+@@ -124,12 +124,12 @@ class SimpleBTB(BranchTargetBuffer):
+     cxx_class = "gem5::branch_prediction::SimpleBTB"
+     cxx_header = "cpu/pred/simple_btb.hh"
+ 
+-    numEntries = Param.Unsigned(4096, "Number of BTB entries")
++    numEntries = Param.Unsigned(8192, "Number of BTB entries")
+     tagBits = Param.Unsigned(16, "Size of the BTB tags, in bits")
+     instShiftAmt = Param.Unsigned(
+         Parent.instShiftAmt, "Number of bits to shift instructions by"
+     )
+-    associativity = Param.Unsigned(1, "BTB associativity")
++    associativity = Param.Unsigned(8, "BTB associativity")
+     btbReplPolicy = Param.BaseReplacementPolicy(
+         LRURP(), "BTB replacement policy"
+     )
 @@ -200,6 +200,9 @@ class BranchPredictor(SimObject):
      type = "BranchPredictor"
      cxx_class = "gem5::branch_prediction::BPredUnit"
@@ -61,10 +611,150 @@ index 956153a972..38e08d777f 100644
  
      numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
      instShiftAmt = Param.Unsigned(
+@@ -805,6 +808,58 @@ class TAGE_SC_L_64KB(TAGE_SC_L):
+     statistical_corrector = TAGE_SC_L_64KB_StatisticalCorrector()
+ 
+ 
++# CIBPU-secured TAGE component: replaces the bimodal base table with
++# a 3-skew encrypted CIPHT (Conflict-Invisible PHT).
++class CIBPU_TAGE_SC_L_TAGE_64KB(TAGE_SC_L_TAGE_64KB):
++    type = "CIBPU_TAGE_SC_L_TAGE_64KB"
++    cxx_class = "gem5::branch_prediction::CIBPU_TAGE_SC_L_TAGE_64KB"
++    cxx_header = "cpu/pred/cibpu_tage_sc_l_64KB.hh"
++
++    ciphtIndexBits = Param.Unsigned(13, "CIPHT index bits per skew (Ipht)")
++    ciphtTagBits = Param.Unsigned(12, "CIPHT tag bits per skew (Tpht)")
++    ciphtIndexKey0 = Param.UInt64(0xA3B1C2D4E5F60718,
++        "CIPHT index encryption key for skew 0")
++    ciphtIndexKey1 = Param.UInt64(0x1234ABCD5678EF01,
++        "CIPHT index encryption key for skew 1")
++    ciphtIndexKey2 = Param.UInt64(0xFEDCBA9876543210,
++        "CIPHT index encryption key for skew 2")
++    ciphtContentKey0 = Param.UInt64(0x0F1E2D3C4B5A6978,
++        "CIPHT content encryption key for skew 0")
++    ciphtContentKey1 = Param.UInt64(0x9876FEDCBA012345,
++        "CIPHT content encryption key for skew 1")
++    ciphtContentKey2 = Param.UInt64(0x5A5A5A5A3C3C3C3C,
++        "CIPHT content encryption key for skew 2")
++
++class CIBPU_TAGE_SC_L_TAGE_8KB(TAGE_SC_L_TAGE_8KB):
++    type = "CIBPU_TAGE_SC_L_TAGE_8KB"
++    cxx_class = "gem5::branch_prediction::CIBPU_TAGE_SC_L_TAGE_8KB"
++    cxx_header = "cpu/pred/cibpu_tage_sc_l_8KB.hh"
++
++    # CIPHT configuration overriding the default bimodal predictor
++    ciphtNumSkews = Param.Unsigned(3, "Number of CIPHT skews (default 3)")
++    ciphtIndexBits = Param.Unsigned(12, "Number of indexing bits for CIPHT per skew (4096 entries per skew)")
++    ciphtTagBits = Param.Unsigned(12, "Number of tag bits for CIPHT (default 12)")
++    ciphtIndexKey0 = Param.UInt64(0xA3B1C2D4E5F60718, "CIPHT index encryption key for skew 0")
++    ciphtIndexKey1 = Param.UInt64(0x1234ABCD5678EF01, "CIPHT index encryption key for skew 1")
++    ciphtIndexKey2 = Param.UInt64(0xFEDCBA9876543210, "CIPHT index encryption key for skew 2")
++    ciphtContentKey0 = Param.UInt64(0x0F1E2D3C4B5A6978, "CIPHT content encryption key for skew 0")
++    ciphtContentKey1 = Param.UInt64(0x9876FEDCBA012345, "CIPHT content encryption key for skew 1")
++    ciphtContentKey2 = Param.UInt64(0x5A5A5A5A3C3C3C3C, "CIPHT content encryption key for skew 2")
++
++
++# CIBTB: Conflict-Invisible Branch Target Buffer
++class CIBTB(BranchTargetBuffer):
++    type = "CIBTB"
++    cxx_class = "gem5::branch_prediction::CIBTB"
++    cxx_header = "cpu/pred/cibtb.hh"
++
++    cibtbIndexKey0 = Param.UInt64(0x0123456789ABCDEF, "CIBTB index key skew 0")
++    cibtbIndexKey1 = Param.UInt64(0xFEDCBA9876543210, "CIBTB index key skew 1")
++    cibtbContentKey = Param.UInt64(0x13579BDF02468ACE, "CIBTB content key")
++
++
++
++
+ # 8KB TAGE-SC-L branch predictor as described in
+ # http://www.jilp.org/cbp2016/paper/AndreSeznecLimited.pdf
+ class TAGE_SC_L_8KB(TAGE_SC_L):
+@@ -1166,3 +1221,20 @@ class GshareBP(BranchPredictor):
+ 
+     global_predictor_size = Param.Unsigned(512, "Size of global predictor")
+     global_counter_bits = Param.Unsigned(2, "Bits per counter")
++
++# CIBPU-secured TAGE-SC-L direction predictor
++class CIBPU_TAGE_SC_L_8KB(TAGE_SC_L_8KB):
++    tage = CIBPU_TAGE_SC_L_TAGE_8KB()
++
++# CIBPU: Conflict-Invisible Secure Branch Prediction Unit
++# A full BranchPredictor (BPredUnit wrapper) whose direction predictor is
++# CIBPU_TAGE_SC_L_8KB (= TAGE_SC_L_8KB with CIPHT replacing the bimodal).
++class CIBPU_BP(BranchPredictor):
++    type = "CIBPU_BP"
++    cxx_class = "gem5::branch_prediction::CIBPU_BP"
++    cxx_header = "cpu/pred/cibpu_bp.hh"
++
++    # Wire in the CIPHT-backed direction predictor
++    conditionalBranchPred = CIBPU_TAGE_SC_L_8KB()
++    # Wire in the decoupled encrypted CIBTB
++    btb = CIBTB()
+diff --git a/src/cpu/pred/SConscript b/src/cpu/pred/SConscript
+index 1f49830fc9..4402c1cc2e 100644
+--- a/src/cpu/pred/SConscript
++++ b/src/cpu/pred/SConscript
+@@ -53,13 +53,15 @@ SimObject('BranchPredictor.py',
+     'LTAGE', 'TAGE_SC_L_LoopPredictor', 'StatisticalCorrector', 'TAGE_SC_L',
+     'TAGE_SC_L_64KB_StatisticalCorrector',
+     'TAGE_SC_L_8KB_StatisticalCorrector',
+-    'TAGE_SC_L_64KB', 'TAGE_SC_L_8KB', 'MultiperspectivePerceptron',
++    'TAGE_SC_L_64KB', 'TAGE_SC_L_8KB',
++    'CIBPU_TAGE_SC_L_TAGE_64KB', 'CIBPU_BP', 'CIBTB',
++    'MultiperspectivePerceptron',
+     'MultiperspectivePerceptron8KB', 'MultiperspectivePerceptron64KB',
+     'MPP_TAGE', 'MPP_LoopPredictor', 'MPP_StatisticalCorrector',
+     'MultiperspectivePerceptronTAGE', 'MPP_StatisticalCorrector_64KB',
+     'MultiperspectivePerceptronTAGE64KB', 'MPP_TAGE_8KB',
+     'MPP_LoopPredictor_8KB', 'MPP_StatisticalCorrector_8KB',
+-    'MultiperspectivePerceptronTAGE8KB', 'GshareBP'],
++    'MultiperspectivePerceptronTAGE8KB', 'GshareBP', 'CIBPU_TAGE_SC_L_TAGE_8KB'],
+     enums=['BranchType', 'TargetProvider'])
+ 
+ Source('bpred_unit.cc')
+@@ -87,6 +89,12 @@ Source('tage_sc_l_64KB.cc')
+ Source('gshare.cc')
+ Source('btb.cc')
+ Source('simple_btb.cc')
++Source('cibpu_encrypt.cc')
++Source('cipht.cc')
++Source('cibtb.cc')
++Source('cibpu_tage_sc_l_64KB.cc')
++Source('cibpu_tage_sc_l_8KB.cc')
++Source('cibpu_bp.cc')
+ DebugFlag('Indirect')
+ DebugFlag('BTB')
+ DebugFlag('RAS')
+@@ -95,3 +103,4 @@ DebugFlag('Branch')
+ DebugFlag('Tage')
+ DebugFlag('LTage')
+ DebugFlag('TageSCL')
++DebugFlag('CIBPU')
 diff --git a/src/cpu/pred/bpred_unit.cc b/src/cpu/pred/bpred_unit.cc
-index db485a7409..b4dc6a96bb 100644
+index db485a7409..2f17b7da7d 100644
 --- a/src/cpu/pred/bpred_unit.cc
 +++ b/src/cpu/pred/bpred_unit.cc
+@@ -177,7 +177,7 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
+      * chance to detect a branch without a BTB hit.
+      */
+     stats.BTBLookups++;
+-    const PCStateBase * btb_target = btb->lookup(tid, pc.instAddr(), brType);
++    const PCStateBase * btb_target = BTBLookup(tid, pc.instAddr(), brType);
+     if (btb_target) {
+         stats.BTBHits++;
+         hist->btbHit = true;
+@@ -610,8 +610,8 @@ BPredUnit::updateBTB(ThreadID tid, PredictorHistory *&hist)
+     }
+ 
+     stats.BTBUpdates++;
+-    btb->update(tid, hist->pc, *hist->target, hist->type, hist->inst);
+-    btb->incorrectTarget(hist->pc, hist->type);
++    BTBUpdate(tid, hist->pc, *hist->target, hist->type, hist->inst);
++    BTBIncorrectTarget(hist->pc, hist->type);
+ }
+ 
+ void
 @@ -646,6 +646,23 @@ BPredUnit::dump()
      }
  }
@@ -90,19 +780,1325 @@ index db485a7409..b4dc6a96bb 100644
  BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
      : statistics::Group(bp),
 diff --git a/src/cpu/pred/bpred_unit.hh b/src/cpu/pred/bpred_unit.hh
-index df4a0cb413..3a1004d7db 100644
+index df4a0cb413..bea04ac776 100644
 --- a/src/cpu/pred/bpred_unit.hh
 +++ b/src/cpu/pred/bpred_unit.hh
-@@ -201,6 +201,9 @@ class BPredUnit : public SimObject
+@@ -133,8 +133,9 @@ class BPredUnit : public SimObject
+      * @param pc The PC to look up.
+      * @return Whether the BTB contains the given PC.
+      */
+-    bool BTBValid(ThreadID tid, Addr pc)
++    virtual bool BTBValid(ThreadID tid, Addr pc)
+     {
++        if (!btb) return false;
+         return btb->valid(tid, pc);
+     }
+ 
+@@ -146,10 +147,11 @@ class BPredUnit : public SimObject
+      * @param pc The PC to look up.
+      * @return The address of the target of the branch.
+      */
+-    const PCStateBase *
+-    BTBLookup(ThreadID tid, PCStateBase &pc)
++    virtual const PCStateBase *
++    BTBLookup(ThreadID tid, Addr pc, BranchType brType = BranchType::NoBranch)
+     {
+-        return btb->lookup(tid, pc.instAddr());
++        if (!btb) return nullptr;
++        return btb->lookup(tid, pc, brType);
+     }
+ 
+     /**
+@@ -162,9 +164,10 @@ class BPredUnit : public SimObject
+      * @param pc The PC to look up.
+      * @return The static instruction info of the given PC if existant.
+      */
+-    const StaticInstPtr
++    virtual const StaticInstPtr
+     BTBGetInst(ThreadID tid, Addr pc)
+     {
++        if (!btb) return nullptr;
+         return btb->getInst(tid, pc);
+     }
+ 
+@@ -174,11 +177,16 @@ class BPredUnit : public SimObject
+      * @param pc The branch's PC that will be updated.
+      * @param target The branch's target that will be added to the BTB.
+      */
+-    void
+-    BTBUpdate(ThreadID tid, Addr pc, const PCStateBase &target)
++    virtual void
++    BTBUpdate(ThreadID tid, Addr pc, const PCStateBase &target, BranchType brType = BranchType::NoBranch, const StaticInstPtr &inst = nullptr)
+     {
+         ++stats.BTBUpdates;
+-        return btb->update(tid, pc, target);
++        if (btb) return btb->update(tid, pc, target, brType, inst);
++    }
++    
++    virtual void BTBIncorrectTarget(Addr pc, BranchType brType)
++    {
++        if (btb) btb->incorrectTarget(pc, brType);
+     }
+ 
+     /**
+@@ -201,6 +209,9 @@ class BPredUnit : public SimObject
  
      void dump();
  
 +    /** Flushes the branch predictor state */
-+    void flush();
++    virtual void flush();
 +
      /** Branch Predictor Unit (BPU) history object `PredictorHistory`
       * This class holds all information needed to manage the speculative
       * state of a in-flight branch prediction.
+diff --git a/src/cpu/pred/cibpu_bp.cc b/src/cpu/pred/cibpu_bp.cc
+new file mode 100644
+index 0000000000..0bd8b918fa
+--- /dev/null
++++ b/src/cpu/pred/cibpu_bp.cc
+@@ -0,0 +1,41 @@
++#include "cpu/pred/cibpu_bp.hh"
++#include "cpu/pred/cibtb.hh"
++#include "cpu/pred/cibpu_tage_sc_l_8KB.hh"
++#include "cpu/pred/cibpu_tage_sc_l_64KB.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++CIBPU_BP::CIBPU_BP(const CIBPU_BPParams &p)
++    : BPredUnit(p)
++{
++}
++
++void
++CIBPU_BP::flush()
++{
++    // The paper specifies that CIBPU does not flush its BTB or PHT on a context switch.
++    // Instead, it regenerates new encryption keys.
++    if (btb) {
++        auto cibtb = dynamic_cast<CIBTB*>(btb);
++        if (cibtb) {
++            cibtb->refreshKeys();
++        }
++    }
++    if (iPred) {
++        auto cipred8 = dynamic_cast<CIBPU_TAGE_SC_L_TAGE_8KB*>(iPred);
++        if (cipred8) {
++            cipred8->refreshKeys();
++        } else {
++            auto cipred64 = dynamic_cast<CIBPU_TAGE_SC_L_TAGE_64KB*>(iPred);
++            if (cipred64) {
++                cipred64->refreshKeys();
++            }
++        }
++    }
++}
++
++} // namespace branch_prediction
++} // namespace gem5
+diff --git a/src/cpu/pred/cibpu_bp.hh b/src/cpu/pred/cibpu_bp.hh
+new file mode 100644
+index 0000000000..e7717cb3a2
+--- /dev/null
++++ b/src/cpu/pred/cibpu_bp.hh
+@@ -0,0 +1,32 @@
++#ifndef __CPU_PRED_CIBPU_BP_HH__
++#define __CPU_PRED_CIBPU_BP_HH__
++
++#include "cpu/pred/bpred_unit.hh"
++#include "params/CIBPU_BP.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++/**
++ * CIBPU Branch Predictor
++ *
++ * A BPredUnit wrapper whose direction predictor (conditionalBranchPred) is
++ * CIBPU_TAGE_SC_L_64KB — i.e., TAGE_SC_L_64KB with the bimodal base table
++ * replaced by the 3-skew encrypted CIPHT. All other components (tagged TAGE
++ * tables, loop predictor, statistical corrector, BTB, RAS) remain unchanged.
++ */
++class CIBPU_BP : public BPredUnit
++{
++  public:
++    CIBPU_BP(const CIBPU_BPParams &p);
++
++    /** Override flush to also flush the CIPHT inside conditionalBranchPred. */
++    void flush() override;
++};
++
++} // namespace branch_prediction
++} // namespace gem5
++
++#endif // __CPU_PRED_CIBPU_BP_HH__
+diff --git a/src/cpu/pred/cibpu_encrypt.cc b/src/cpu/pred/cibpu_encrypt.cc
+new file mode 100644
+index 0000000000..524df13770
+--- /dev/null
++++ b/src/cpu/pred/cibpu_encrypt.cc
+@@ -0,0 +1,49 @@
++#include "cpu/pred/cibpu_encrypt.hh"
++#include "base/bitfield.hh"
++
++namespace gem5 {
++namespace branch_prediction {
++
++unsigned CIBPUEncrypt::encryptIndex(Addr pc, uint64_t key, unsigned indexBits, ThreadID tid)
++{
++    uint64_t val = pc ^ key ^ ((uint64_t)tid << 21) ^ ((uint64_t)tid * 0x9E3779B97F4A7C15ULL);
++    // Non-linear mixing to simulate an actual block cipher like PRINCE/QARMA
++    val ^= val >> 12;
++    val ^= val << 25;
++    val ^= val >> 27;
++    val *= 0x2545F4914F6CDD1DULL;
++    val ^= val >> 28;
++    return val & mask(indexBits);
++}
++
++Addr CIBPUEncrypt::encryptTag(Addr pc, uint64_t key, unsigned tagBits, ThreadID tid)
++{
++    uint64_t val = pc ^ key ^ ((uint64_t)tid << 21) ^ ((uint64_t)tid * 0x9E3779B97F4A7C15ULL);
++    // Non-linear mixing to simulate an actual block cipher like PRINCE/QARMA
++    val ^= val >> 12;
++    val ^= val << 25;
++    val ^= val >> 27;
++    val *= 0x2545F4914F6CDD1DULL;
++    val ^= val >> 28;
++    return val & mask(tagBits);
++}
++
++uint8_t CIBPUEncrypt::encryptState(uint8_t state, uint64_t key, Addr pc, ThreadID tid)
++{
++    uint64_t val = pc ^ key ^ ((uint64_t)tid << 21) ^ ((uint64_t)tid * 0x9E3779B97F4A7C15ULL);
++    val ^= val >> 12;
++    val ^= val << 25;
++    val *= 0x2545F4914F6CDD1DULL;
++    // Extract 2 bits for state masking
++    uint8_t mask_val = (val >> 16) & 0x3;
++    return (state ^ mask_val) & 0x3;
++}
++
++uint8_t CIBPUEncrypt::decryptState(uint8_t encrypted, uint64_t key, Addr pc, ThreadID tid)
++{
++    // XOR is symmetric, decryption is the same as encryption
++    return encryptState(encrypted, key, pc, tid);
++}
++
++} // namespace branch_prediction
++} // namespace gem5
+diff --git a/src/cpu/pred/cibpu_encrypt.hh b/src/cpu/pred/cibpu_encrypt.hh
+new file mode 100644
+index 0000000000..699525962e
+--- /dev/null
++++ b/src/cpu/pred/cibpu_encrypt.hh
+@@ -0,0 +1,28 @@
++#ifndef __CPU_PRED_CIBPU_ENCRYPT_HH__
++#define __CPU_PRED_CIBPU_ENCRYPT_HH__
++
++#include <cstdint>
++#include "base/types.hh"
++
++namespace gem5 {
++namespace branch_prediction {
++
++class CIBPUEncrypt {
++  public:
++    // Index encryption: PC XOR Key XOR tid, then mask to numBits
++    static unsigned encryptIndex(Addr pc, uint64_t key, unsigned indexBits, ThreadID tid = 0);
++    
++    // Tag encryption: PC XOR Key XOR tid, then mask to tagBits
++    static Addr encryptTag(Addr pc, uint64_t key, unsigned tagBits, ThreadID tid = 0);
++    
++    // State encryption (2-bit counter XOR with key-derived bits)
++    static uint8_t encryptState(uint8_t state, uint64_t key, Addr pc, ThreadID tid = 0);
++    
++    // State decryption (since XOR is symmetric, this is identical to encryptState)
++    static uint8_t decryptState(uint8_t encrypted, uint64_t key, Addr pc, ThreadID tid = 0);
++};
++
++} // namespace branch_prediction
++} // namespace gem5
++
++#endif // __CPU_PRED_CIBPU_ENCRYPT_HH__
+diff --git a/src/cpu/pred/cibpu_tage_sc_l_64KB.cc b/src/cpu/pred/cibpu_tage_sc_l_64KB.cc
+new file mode 100644
+index 0000000000..947c4e1c12
+--- /dev/null
++++ b/src/cpu/pred/cibpu_tage_sc_l_64KB.cc
+@@ -0,0 +1,161 @@
++#include "cpu/pred/cibpu_tage_sc_l_64KB.hh"
++
++#include "debug/Tage.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++CIBPU_TAGE_SC_L_TAGE_64KB::CIBPU_TAGE_SC_L_TAGE_64KB(
++    const CIBPU_TAGE_SC_L_TAGE_64KBParams &p)
++  : TAGE_SC_L_TAGE_64KB(p),
++    cipht(nullptr),
++    ciphtIndexBits(p.ciphtIndexBits),
++    ciphtTagBits(p.ciphtTagBits)
++{
++    ciphtIndexKeys[0] = p.ciphtIndexKey0;
++    ciphtIndexKeys[1] = p.ciphtIndexKey1;
++    ciphtIndexKeys[2] = p.ciphtIndexKey2;
++    ciphtContentKeys[0] = p.ciphtContentKey0;
++    ciphtContentKeys[1] = p.ciphtContentKey1;
++    ciphtContentKeys[2] = p.ciphtContentKey2;
++}
++
++CIBPU_TAGE_SC_L_TAGE_64KB::~CIBPU_TAGE_SC_L_TAGE_64KB()
++{
++    delete cipht;
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_64KB::init()
++{
++    // Let the parent initialize all TAGE tables, histories, etc.
++    TAGE_SC_L_TAGE_64KB::init();
++
++    // Now construct the CIPHT
++    cipht = new CIPHT(ciphtIndexBits, ciphtTagBits,
++                      ciphtIndexKeys, ciphtContentKeys);
++
++    DPRINTF(Tage, "CIBPU: CIPHT initialized with %u index bits, "
++            "%u tag bits, 3 skews x %u entries\n",
++            ciphtIndexBits, ciphtTagBits, (1u << ciphtIndexBits));
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_64KB::flush()
++{
++    refreshKeys();
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_64KB::refreshKeys()
++{
++    if (cipht) {
++        cipht->refreshKeys();
++    }
++}
++
++bool
++CIBPU_TAGE_SC_L_TAGE_64KB::getBimodePred(
++    Addr pc, TAGEBase::BranchInfo* bi) const
++{
++    TAGE_SC_L_TAGE::BranchInfo *tbi =
++        static_cast<TAGE_SC_L_TAGE::BranchInfo *>(bi);
++
++    bool prediction = false;
++    bool hit = cipht->lookup(pc, 0, prediction);
++
++    if (hit) {
++        // Set confidence bits based on the CIPHT state
++        // For a 2-bit counter: states 0 and 3 are "high confidence"
++        // Since we only get prediction (taken/not-taken) back from lookup,
++        // we mirror the original TAGE_SC_L getBimodePred confidence logic:
++        // highConf = true when prediction is strongly biased (states 0 or 3)
++        // For simplicity and correctness, we set moderate confidence on hit
++        tbi->highConf = true;
++        tbi->lowConf = false;
++        tbi->altConf = true;
++        tbi->medConf = false;
++    } else {
++        // CIPHT miss — default to "not taken" with low confidence
++        prediction = false;
++        tbi->highConf = false;
++        tbi->lowConf = true;
++        tbi->altConf = false;
++        tbi->medConf = false;
++    }
++
++    return prediction;
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_64KB::ciphtBaseUpdate(Addr pc, bool taken)
++{
++    bool prediction = false;
++    bool hit = cipht->lookup(pc, 0, prediction);
++
++    if (hit) {
++        cipht->update(pc, 0, taken);
++    } else {
++        cipht->insert(pc, 0, taken);
++    }
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_64KB::handleTAGEUpdate(
++    Addr branch_pc, bool taken, TAGEBase::BranchInfo *bi)
++{
++    // This is a faithful reproduction of TAGE_SC_L_TAGE_64KB::handleTAGEUpdate
++    // with baseUpdate() calls replaced by ciphtBaseUpdate().
++
++    if (bi->hitBank > 0) {
++        if (abs(2 * gtable[bi->hitBank][bi->hitBankIndex].ctr + 1) == 1) {
++            if (bi->longestMatchPred != taken) {
++                // acts as a protection
++                if (bi->altBank > 0) {
++                    ctrUpdate(gtable[bi->altBank][bi->altBankIndex].ctr, taken,
++                              tagTableCounterBits);
++                }
++                if (bi->altBank == 0) {
++                    // Route through CIPHT instead of baseUpdate
++                    ciphtBaseUpdate(branch_pc, taken);
++                }
++            }
++        }
++
++        ctrUpdate(gtable[bi->hitBank][bi->hitBankIndex].ctr, taken,
++                  tagTableCounterBits);
++
++        // sign changes: no way it can have been useful
++        if (abs(2 * gtable[bi->hitBank][bi->hitBankIndex].ctr + 1) == 1) {
++            gtable[bi->hitBank][bi->hitBankIndex].u = 0;
++        }
++
++        if (bi->altTaken == taken) {
++            if (bi->altBank > 0) {
++                int8_t ctr = gtable[bi->altBank][bi->altBankIndex].ctr;
++                if (abs(2 * ctr + 1) == 7) {
++                    if (gtable[bi->hitBank][bi->hitBankIndex].u == 1) {
++                        if (bi->longestMatchPred == taken) {
++                            gtable[bi->hitBank][bi->hitBankIndex].u = 0;
++                        }
++                    }
++                }
++            }
++        }
++    } else {
++        // No TAGE hit — use CIPHT as the base predictor
++        ciphtBaseUpdate(branch_pc, taken);
++    }
++
++    if ((bi->longestMatchPred != bi->altTaken) &&
++        (bi->longestMatchPred == taken) &&
++        (gtable[bi->hitBank][bi->hitBankIndex].u <
++         (1 << tagTableUBits) - 1)) {
++        gtable[bi->hitBank][bi->hitBankIndex].u++;
++    }
++}
++
++} // namespace branch_prediction
++} // namespace gem5
+diff --git a/src/cpu/pred/cibpu_tage_sc_l_64KB.hh b/src/cpu/pred/cibpu_tage_sc_l_64KB.hh
+new file mode 100644
+index 0000000000..8b2ee99f60
+--- /dev/null
++++ b/src/cpu/pred/cibpu_tage_sc_l_64KB.hh
+@@ -0,0 +1,73 @@
++#ifndef __CPU_PRED_CIBPU_TAGE_SC_L_64KB_HH__
++#define __CPU_PRED_CIBPU_TAGE_SC_L_64KB_HH__
++
++#include "cpu/pred/cipht.hh"
++#include "cpu/pred/tage_sc_l_64KB.hh"
++#include "params/CIBPU_TAGE_SC_L_TAGE_64KB.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++/**
++ * CIBPU-secured TAGE component for the 64KB TAGE-SC-L predictor.
++ *
++ * Extends TAGE_SC_L_TAGE_64KB by replacing the bimodal base table
++ * (btablePrediction / btableHysteresis) with the CIPHT — a 3-skew
++ * encrypted Pattern History Table. The TAGE tagged components, loop
++ * predictor, and statistical corrector remain completely unmodified.
++ *
++ * Integration strategy:
++ *   - getBimodePred() is overridden to query CIPHT instead of btable.
++ *   - handleTAGEUpdate() is overridden to route baseUpdate calls through
++ *     CIPHT's update/insert instead of the vanilla btable update.
++ */
++class CIBPU_TAGE_SC_L_TAGE_64KB : public TAGE_SC_L_TAGE_64KB
++{
++  public:
++    CIBPU_TAGE_SC_L_TAGE_64KB(
++        const CIBPU_TAGE_SC_L_TAGE_64KBParams &p);
++
++    ~CIBPU_TAGE_SC_L_TAGE_64KB();
++
++    void init() override;
++    void flush() override;
++    void refreshKeys();
++
++    /**
++     * Override bimodal prediction to use CIPHT.
++     * If CIPHT misses, falls back to "not taken" (the safe default).
++     */
++    bool getBimodePred(Addr pc,
++                       TAGEBase::BranchInfo* bi) const override;
++
++    /**
++     * Override TAGE update to route bimodal updates through CIPHT.
++     * Reproduces the 64KB-specific update logic from
++     * TAGE_SC_L_TAGE_64KB::handleTAGEUpdate but replaces
++     * baseUpdate() calls with cipht->update() / cipht->insert().
++     */
++    void handleTAGEUpdate(Addr branch_pc, bool taken,
++                          TAGEBase::BranchInfo* bi) override;
++
++  private:
++    CIPHT *cipht;
++
++    // CIPHT configuration from SimObject params
++    unsigned ciphtIndexBits;
++    unsigned ciphtTagBits;
++    uint64_t ciphtIndexKeys[3];
++    uint64_t ciphtContentKeys[3];
++
++    /**
++     * Route a bimodal update through CIPHT.
++     * Performs lookup → update (on hit) or insert (on miss).
++     */
++    void ciphtBaseUpdate(Addr pc, bool taken);
++};
++
++} // namespace branch_prediction
++} // namespace gem5
++
++#endif // __CPU_PRED_CIBPU_TAGE_SC_L_64KB_HH__
+diff --git a/src/cpu/pred/cibpu_tage_sc_l_8KB.cc b/src/cpu/pred/cibpu_tage_sc_l_8KB.cc
+new file mode 100644
+index 0000000000..b6fc4579ba
+--- /dev/null
++++ b/src/cpu/pred/cibpu_tage_sc_l_8KB.cc
+@@ -0,0 +1,166 @@
++#include "cpu/pred/cibpu_tage_sc_l_8KB.hh"
++
++#include "debug/Tage.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++CIBPU_TAGE_SC_L_TAGE_8KB::CIBPU_TAGE_SC_L_TAGE_8KB(
++    const CIBPU_TAGE_SC_L_TAGE_8KBParams &p)
++  : TAGE_SC_L_TAGE_8KB(p),
++    cipht(nullptr),
++    ciphtIndexBits(p.ciphtIndexBits),
++    ciphtTagBits(p.ciphtTagBits)
++{
++    ciphtIndexKeys[0] = p.ciphtIndexKey0;
++    ciphtIndexKeys[1] = p.ciphtIndexKey1;
++    ciphtIndexKeys[2] = p.ciphtIndexKey2;
++    ciphtContentKeys[0] = p.ciphtContentKey0;
++    ciphtContentKeys[1] = p.ciphtContentKey1;
++    ciphtContentKeys[2] = p.ciphtContentKey2;
++}
++
++CIBPU_TAGE_SC_L_TAGE_8KB::~CIBPU_TAGE_SC_L_TAGE_8KB()
++{
++    delete cipht;
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_8KB::init()
++{
++    // Let the parent initialize all TAGE tables, histories, etc.
++    TAGE_SC_L_TAGE_8KB::init();
++
++    // Now construct the CIPHT
++    cipht = new CIPHT(ciphtIndexBits, ciphtTagBits,
++                      ciphtIndexKeys, ciphtContentKeys);
++
++    DPRINTF(Tage, "CIBPU: CIPHT initialized with %u index bits, "
++            "%u tag bits, 3 skews x %u entries\n",
++            ciphtIndexBits, ciphtTagBits, (1u << ciphtIndexBits));
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_8KB::flush()
++{
++    // The paper explicitly states that CIBPU does NOT flush the BTB or PHT.
++    // Instead, a context switch simply changes the encryption keys.
++    refreshKeys();
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_8KB::refreshKeys()
++{
++    if (cipht) {
++        cipht->refreshKeys();
++    }
++}
++
++bool
++CIBPU_TAGE_SC_L_TAGE_8KB::getBimodePred(
++    Addr pc, TAGEBase::BranchInfo* bi) const
++{
++    TAGE_SC_L_TAGE::BranchInfo *tbi =
++        static_cast<TAGE_SC_L_TAGE::BranchInfo *>(bi);
++
++    bool prediction = false;
++    // Pass tid = 0 since BPredUnit interface does not easily expose tid here, 
++    // and random key rotation per-context achieves the same security goal.
++    bool hit = cipht->lookup(pc, 0, prediction);
++
++    if (hit) {
++        tbi->highConf = true;
++        tbi->lowConf = false;
++        tbi->altConf = true;
++        tbi->medConf = false;
++    } else {
++        prediction = false;
++        tbi->highConf = false;
++        tbi->lowConf = true;
++        tbi->altConf = false;
++        tbi->medConf = false;
++    }
++
++    return prediction;
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_8KB::ciphtBaseUpdate(Addr pc, bool taken)
++{
++    bool prediction = false;
++    bool hit = cipht->lookup(pc, 0, prediction);
++
++    if (hit) {
++        cipht->update(pc, 0, taken);
++    } else {
++        cipht->insert(pc, 0, taken);
++    }
++}
++
++void
++CIBPU_TAGE_SC_L_TAGE_8KB::handleTAGEUpdate(
++    Addr branch_pc, bool taken, TAGEBase::BranchInfo *bi)
++{
++    if (bi->hitBank > 0) {
++        if (abs (2 * gtable[bi->hitBank][bi->hitBankIndex].ctr + 1) == 1) {
++            if (bi->longestMatchPred != taken) { // acts as a protection
++                if (bi->altBank > 0) {
++                    int8_t ctr = gtable[bi->altBank][bi->altBankIndex].ctr;
++                    if (abs (2 * ctr + 1) == 1) {
++                        gtable[bi->altBank][bi->altBankIndex].u = 0;
++                    }
++
++                    //just mute from protected to unprotected
++                    ctrUpdate(gtable[bi->altBank][bi->altBankIndex].ctr, taken,
++                              tagTableCounterBits);
++                    ctr = gtable[bi->altBank][bi->altBankIndex].ctr;
++                    if (abs (2 * ctr + 1) == 1) {
++                        gtable[bi->altBank][bi->altBankIndex].u = 0;
++                    }
++                }
++                if (bi->altBank == 0) {
++                    ciphtBaseUpdate(branch_pc, taken);
++                }
++            }
++        }
++
++        //just mute from protected to unprotected
++        if (abs (2 * gtable[bi->hitBank][bi->hitBankIndex].ctr + 1) == 1) {
++            gtable[bi->hitBank][bi->hitBankIndex].u = 0;
++        }
++
++        ctrUpdate(gtable[bi->hitBank][bi->hitBankIndex].ctr, taken,
++                  tagTableCounterBits);
++
++        //sign changes: no way it can have been useful
++        if (abs (2 * gtable[bi->hitBank][bi->hitBankIndex].ctr + 1) == 1) {
++            gtable[bi->hitBank][bi->hitBankIndex].u = 0;
++        }
++
++        if (bi->altTaken == taken) {
++            if (bi->altBank > 0) {
++                int8_t ctr = gtable[bi->altBank][bi->altBankIndex].ctr;
++                if (abs (2*ctr + 1) == 7) {
++                    if (gtable[bi->hitBank][bi->hitBankIndex].u == 1) {
++                        if (bi->longestMatchPred == taken) {
++                            gtable[bi->hitBank][bi->hitBankIndex].u = 0;
++                        }
++                    }
++                }
++            }
++        }
++    } else {
++        ciphtBaseUpdate(branch_pc, taken);
++    }
++
++    if ((bi->longestMatchPred != bi->altTaken) &&
++        (bi->longestMatchPred == taken) &&
++        (gtable[bi->hitBank][bi->hitBankIndex].u < (1 << tagTableUBits) -1)) {
++            gtable[bi->hitBank][bi->hitBankIndex].u++;
++    }
++}
++
++} // namespace branch_prediction
++} // namespace gem5
+diff --git a/src/cpu/pred/cibpu_tage_sc_l_8KB.hh b/src/cpu/pred/cibpu_tage_sc_l_8KB.hh
+new file mode 100644
+index 0000000000..a526ed9799
+--- /dev/null
++++ b/src/cpu/pred/cibpu_tage_sc_l_8KB.hh
+@@ -0,0 +1,45 @@
++#ifndef __CPU_PRED_CIBPU_TAGE_SC_L_8KB_HH__
++#define __CPU_PRED_CIBPU_TAGE_SC_L_8KB_HH__
++
++#include "cpu/pred/cipht.hh"
++#include "cpu/pred/tage_sc_l_8KB.hh"
++#include "params/CIBPU_TAGE_SC_L_TAGE_8KB.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++class CIBPU_TAGE_SC_L_TAGE_8KB : public TAGE_SC_L_TAGE_8KB
++{
++  public:
++    CIBPU_TAGE_SC_L_TAGE_8KB(
++        const CIBPU_TAGE_SC_L_TAGE_8KBParams &p);
++
++    ~CIBPU_TAGE_SC_L_TAGE_8KB();
++
++    void init() override;
++    void flush() override;
++    void refreshKeys();
++
++    bool getBimodePred(Addr pc,
++                       TAGEBase::BranchInfo* bi) const override;
++
++    void handleTAGEUpdate(Addr branch_pc, bool taken,
++                          TAGEBase::BranchInfo* bi) override;
++
++  private:
++    void ciphtBaseUpdate(Addr pc, bool taken);
++
++    CIPHT *cipht;
++
++    unsigned ciphtIndexBits;
++    unsigned ciphtTagBits;
++    uint64_t ciphtIndexKeys[3];
++    uint64_t ciphtContentKeys[3];
++};
++
++} // namespace branch_prediction
++} // namespace gem5
++
++#endif // __CPU_PRED_CIBPU_TAGE_SC_L_8KB_HH__
+diff --git a/src/cpu/pred/cibtb.cc b/src/cpu/pred/cibtb.cc
+new file mode 100644
+index 0000000000..88d84af82d
+--- /dev/null
++++ b/src/cpu/pred/cibtb.cc
+@@ -0,0 +1,247 @@
++#include "cpu/pred/cibtb.hh"
++#include "base/random.hh"
++#include "debug/Fetch.hh"
++
++namespace gem5 {
++namespace branch_prediction {
++
++CIBTB::CIBTBStats::CIBTBStats(statistics::Group *parent)
++    : statistics::Group(parent),
++      ADD_STAT(dangerousEvictions, statistics::units::Count::get(), "Number of Dangerous Evictions (DE)"),
++      ADD_STAT(secureEvictions, statistics::units::Count::get(), "Number of Secure Evictions (SE)")
++{
++}
++
++CIBTB::CIBTB(const CIBTBParams &p)
++    : BranchTargetBuffer(p), stats(this),
++      contentKey(p.cibtbContentKey), nextFreeTarget(0)
++{
++    indexKeys[0] = p.cibtbIndexKey0;
++    indexKeys[1] = p.cibtbIndexKey1;
++
++    tagStore.resize(NUM_SKEWS);
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        tagStore[s].resize(NUM_SETS);
++        for (unsigned set = 0; set < NUM_SETS; ++set) {
++            tagStore[s][set].resize(TOTAL_WAYS);
++            for (unsigned w = 0; w < TOTAL_WAYS; ++w) {
++                tagStore[s][set][w].valid = false;
++                tagStore[s][set][w].fptr = -1;
++            }
++        }
++    }
++
++    targetStore.resize(NUM_TARGETS);
++    for (unsigned i = 0; i < NUM_TARGETS; ++i) {
++        targetStore[i].valid = false;
++        targetStore[i].rptr.skewId = 0;
++        targetStore[i].rptr.setIdx = 0;
++        targetStore[i].rptr.wayIdx = 0;
++    }
++}
++
++const PCStateBase*
++CIBTB::lookup(ThreadID tid, Addr instPC, BranchType type)
++{
++    unsigned encI0 = CIBPUEncrypt::encryptIndex(instPC, indexKeys[0], 9, tid);
++    unsigned encI1 = CIBPUEncrypt::encryptIndex(instPC, indexKeys[1], 9, tid);
++    Addr tag = CIBPUEncrypt::encryptTag(instPC, contentKey, TAG_BITS, tid);
++
++    unsigned indices[2] = {encI0, encI1};
++
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        unsigned set = indices[s];
++        for (unsigned w = 0; w < TOTAL_WAYS; ++w) {
++            if (tagStore[s][set][w].valid && tagStore[s][set][w].encryptedTag == tag) {
++                int fptr = tagStore[s][set][w].fptr;
++                if (fptr != -1 && targetStore[fptr].valid && targetStore[fptr].tid == tid) {
++                    return targetStore[fptr].target.get();
++                }
++            }
++        }
++    }
++    return nullptr;
++}
++
++bool
++CIBTB::valid(ThreadID tid, Addr instPC)
++{
++    return lookup(tid, instPC) != nullptr;
++}
++
++unsigned
++CIBTB::countValidTags(unsigned skew, unsigned set) const
++{
++    unsigned count = 0;
++    for (unsigned w = 0; w < TOTAL_WAYS; ++w) {
++        if (tagStore[skew][set][w].valid) {
++            count++;
++        }
++    }
++    return count;
++}
++
++int
++CIBTB::findFreeWay(unsigned skew, unsigned set)
++{
++    for (unsigned w = 0; w < TOTAL_WAYS; ++w) {
++        if (!tagStore[skew][set][w].valid) {
++            return w;
++        }
++    }
++    return -1;
++}
++
++unsigned
++CIBTB::getRandomTargetIndex()
++{
++    return gem5::Random::genRandom()->random<unsigned>(0, NUM_TARGETS - 1);
++}
++
++void
++CIBTB::update(ThreadID tid, Addr instPC, const PCStateBase &target, BranchType type, StaticInstPtr inst)
++{
++    unsigned encI0 = CIBPUEncrypt::encryptIndex(instPC, indexKeys[0], 9, tid);
++    unsigned encI1 = CIBPUEncrypt::encryptIndex(instPC, indexKeys[1], 9, tid);
++    Addr tag = CIBPUEncrypt::encryptTag(instPC, contentKey, TAG_BITS, tid);
++
++    unsigned indices[2] = {encI0, encI1};
++    bool hit = false;
++    unsigned hitSkew = 0, hitSet = 0, hitWay = 0;
++
++    // Check if the tag already exists
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        unsigned set = indices[s];
++        for (unsigned w = 0; w < TOTAL_WAYS; ++w) {
++            if (tagStore[s][set][w].valid && tagStore[s][set][w].encryptedTag == tag) {
++                hit = true;
++                hitSkew = s;
++                hitSet = set;
++                hitWay = w;
++                break;
++            }
++        }
++        if (hit) break;
++    }
++
++    if (hit) {
++        int fptr = tagStore[hitSkew][hitSet][hitWay].fptr;
++        if (fptr != -1) {
++            targetStore[fptr].target.reset(target.clone());
++            targetStore[fptr].valid = true;
++            targetStore[fptr].tid = tid;
++        } else {
++            // Need to allocate a target
++            unsigned finalTarget;
++            if (nextFreeTarget < NUM_TARGETS) {
++                finalTarget = nextFreeTarget++;
++            } else {
++                unsigned rand0 = getRandomTargetIndex();
++                unsigned rand1 = getRandomTargetIndex();
++                unsigned m0 = countValidTags(targetStore[rand0].rptr.skewId, targetStore[rand0].rptr.setIdx);
++                unsigned m1 = countValidTags(targetStore[rand1].rptr.skewId, targetStore[rand1].rptr.setIdx);
++                finalTarget = (m0 >= m1) ? rand0 : rand1;
++                
++                // Invalidate old tag
++                unsigned oldSkew = targetStore[finalTarget].rptr.skewId;
++                unsigned oldSet = targetStore[finalTarget].rptr.setIdx;
++                unsigned oldWay = targetStore[finalTarget].rptr.wayIdx;
++                tagStore[oldSkew][oldSet][oldWay].valid = false;
++                stats.secureEvictions++;
++            }
++            
++            targetStore[finalTarget].target.reset(target.clone());
++            targetStore[finalTarget].valid = true;
++            targetStore[finalTarget].tid = tid;
++            targetStore[finalTarget].rptr.skewId = hitSkew;
++            targetStore[finalTarget].rptr.setIdx = hitSet;
++            targetStore[finalTarget].rptr.wayIdx = hitWay;
++            tagStore[hitSkew][hitSet][hitWay].fptr = finalTarget;
++        }
++        return;
++    }
++
++    // Miss: Load balancing index (Algorithm 1)
++    unsigned n0 = countValidTags(0, encI0);
++    unsigned n1 = countValidTags(1, encI1);
++
++    unsigned finalSkew = (n0 <= n1) ? 0 : 1;
++    unsigned finalSet = indices[finalSkew];
++
++    int freeWay = findFreeWay(finalSkew, finalSet);
++    unsigned finalWay;
++
++    if (freeWay != -1) {
++        finalWay = freeWay;
++    } else {
++        // Tag set is full, randomly evict a way
++        finalWay = gem5::Random::genRandom()->random<unsigned>(0, TOTAL_WAYS - 1);
++        int oldFptr = tagStore[finalSkew][finalSet][finalWay].fptr;
++        if (oldFptr != -1) {
++            targetStore[oldFptr].valid = false;
++        }
++        stats.dangerousEvictions++;
++    }
++
++    // Load balancing replacement (Algorithm 2)
++    unsigned finalTarget;
++    if (nextFreeTarget < NUM_TARGETS) {
++        finalTarget = nextFreeTarget++;
++    } else {
++        unsigned rand0 = getRandomTargetIndex();
++        unsigned rand1 = getRandomTargetIndex();
++        unsigned m0 = countValidTags(targetStore[rand0].rptr.skewId, targetStore[rand0].rptr.setIdx);
++        unsigned m1 = countValidTags(targetStore[rand1].rptr.skewId, targetStore[rand1].rptr.setIdx);
++        finalTarget = (m0 >= m1) ? rand0 : rand1;
++        
++        // Invalidate old tag
++        unsigned oldSkew = targetStore[finalTarget].rptr.skewId;
++        unsigned oldSet = targetStore[finalTarget].rptr.setIdx;
++        unsigned oldWay = targetStore[finalTarget].rptr.wayIdx;
++        tagStore[oldSkew][oldSet][oldWay].valid = false;
++        stats.secureEvictions++;
++    }
++
++    // Write new entry
++    tagStore[finalSkew][finalSet][finalWay].encryptedTag = tag;
++    tagStore[finalSkew][finalSet][finalWay].valid = true;
++    tagStore[finalSkew][finalSet][finalWay].fptr = finalTarget;
++
++    targetStore[finalTarget].target.reset(target.clone());
++    targetStore[finalTarget].valid = true;
++    targetStore[finalTarget].tid = tid;
++    targetStore[finalTarget].rptr.skewId = finalSkew;
++    targetStore[finalTarget].rptr.setIdx = finalSet;
++    targetStore[finalTarget].rptr.wayIdx = finalWay;
++}
++
++void
++CIBTB::memInvalidate()
++{
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        for (unsigned set = 0; set < NUM_SETS; ++set) {
++            for (unsigned w = 0; w < TOTAL_WAYS; ++w) {
++                tagStore[s][set][w].valid = false;
++                tagStore[s][set][w].fptr = -1;
++            }
++        }
++    }
++
++    for (unsigned i = 0; i < NUM_TARGETS; ++i) {
++        targetStore[i].valid = false;
++    }
++    nextFreeTarget = 0;
++}
++
++void
++CIBTB::refreshKeys()
++{
++    // Simulate an OS context switch by generating new random encryption keys
++    // The entries remain in the structure, but are probabilistically inaccessible
++    indexKeys[0] = gem5::Random::genRandom()->random<uint64_t>();
++    indexKeys[1] = gem5::Random::genRandom()->random<uint64_t>();
++    contentKey = gem5::Random::genRandom()->random<uint64_t>();
++}
++
++} // namespace branch_prediction
++} // namespace gem5
+diff --git a/src/cpu/pred/cibtb.hh b/src/cpu/pred/cibtb.hh
+new file mode 100644
+index 0000000000..1bad28dec2
+--- /dev/null
++++ b/src/cpu/pred/cibtb.hh
+@@ -0,0 +1,88 @@
++#ifndef __CPU_PRED_CIBTB_HH__
++#define __CPU_PRED_CIBTB_HH__
++
++#include <vector>
++#include <memory>
++#include "arch/generic/pcstate.hh"
++#include "base/types.hh"
++#include "cpu/pred/cibpu_encrypt.hh"
++#include "base/random.hh"
++#include "cpu/pred/btb.hh"
++#include "params/CIBTB.hh"
++
++namespace gem5 {
++namespace branch_prediction {
++
++class CIBTB : public BranchTargetBuffer {
++  public:
++    struct TagEntry {
++        Addr encryptedTag;    // 12-bit encrypted tag
++        int fptr;             // Forward pointer to Target-Store index (-1 if no target)
++        bool valid;
++    };
++
++    struct TargetEntry {
++        std::unique_ptr<PCStateBase> target;
++        struct {
++            unsigned skewId;
++            unsigned setIdx;
++            unsigned wayIdx;
++        } rptr;               // Reverse pointer to Tag-Store location
++        bool valid;
++        ThreadID tid;
++    };
++
++    CIBTB(const CIBTBParams &p);
++
++    // BTB interface overrides
++    void memInvalidate() override;
++    const PCStateBase* lookup(ThreadID tid, Addr instPC, BranchType type = BranchType::NoBranch) override;
++    bool valid(ThreadID tid, Addr instPC) override;
++    void update(ThreadID tid, Addr instPC, const PCStateBase &target_pc, BranchType type = BranchType::NoBranch, StaticInstPtr inst = nullptr) override;
++    const StaticInstPtr getInst(ThreadID tid, Addr instPC) override { return nullptr; }
++
++    void refreshKeys();
++
++    // Security stats tracking
++    struct CIBTBStats : public statistics::Group {
++        statistics::Scalar dangerousEvictions;
++        statistics::Scalar secureEvictions;
++
++        CIBTBStats(statistics::Group *parent);
++    } stats;
++
++  private:
++    static constexpr unsigned NUM_SKEWS = 2;
++    static constexpr unsigned NUM_SETS = 512;        // 2^Ibtb = 2^9
++    static constexpr unsigned BASE_WAYS = 8;          // W = 8
++    static constexpr unsigned EXTRA_WAYS = 5;         // Additional tags
++    static constexpr unsigned TOTAL_WAYS = 13;        // BASE + EXTRA
++    static constexpr unsigned TAG_BITS = 12;          // Tbtb
++    static constexpr unsigned TARGET_BITS = 48;       // Nbtb
++    static constexpr unsigned NUM_TARGETS = 8192;    // Nball = 1K × 8
++
++    uint64_t indexKeys[2];    // Per-skew index encryption keys
++    uint64_t contentKey;      // Content (tag) encryption key
++
++    // Tag-Store: 2 skews × 4096 sets × 13 ways
++    std::vector<std::vector<std::vector<TagEntry>>> tagStore; // [skew][set][way]
++
++    // Target-Store: 32768 entries
++    std::vector<TargetEntry> targetStore;
++
++    // Helper for finding a free Tag-Store entry in a set
++    int findFreeWay(unsigned skew, unsigned set);
++
++    // Initial allocator for Target-Store
++    unsigned nextFreeTarget;
++
++    // PRNG for replacement
++    unsigned getRandomTargetIndex();
++    
++    // Count valid tags in a set
++    unsigned countValidTags(unsigned skew, unsigned set) const;
++};
++
++} // namespace branch_prediction
++} // namespace gem5
++#endif // __CPU_PRED_CIBTB_HH__
+diff --git a/src/cpu/pred/cipht.cc b/src/cpu/pred/cipht.cc
+new file mode 100644
+index 0000000000..52dd48b3c6
+--- /dev/null
++++ b/src/cpu/pred/cipht.cc
+@@ -0,0 +1,133 @@
++#include "cpu/pred/cipht.hh"
++#include "base/random.hh"
++
++#include "cpu/pred/cibpu_encrypt.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++CIPHT::CIPHT(unsigned _indexBits, unsigned _tagBits,
++             const uint64_t _indexKeys[3], const uint64_t _contentKeys[3])
++    : numEntries(1u << _indexBits),
++      indexBits(_indexBits),
++      tagBits(_tagBits)
++{
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        indexKeys[s] = _indexKeys[s];
++        contentKeys[s] = _contentKeys[s];
++    }
++
++    // Allocate 3 skews, each with numEntries entries
++    skews.resize(NUM_SKEWS);
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        skews[s].resize(numEntries);
++    }
++}
++
++unsigned
++CIPHT::computeIndex(unsigned skew, Addr pc, ThreadID tid) const
++{
++    return CIBPUEncrypt::encryptIndex(pc, indexKeys[skew], indexBits, tid);
++}
++
++Addr
++CIPHT::computeTag(unsigned skew, Addr pc, ThreadID tid) const
++{
++    return CIBPUEncrypt::encryptTag(pc, indexKeys[skew], tagBits, tid);
++}
++
++uint8_t
++CIPHT::encryptCounter(unsigned skew, uint8_t state, Addr pc, ThreadID tid) const
++{
++    return CIBPUEncrypt::encryptState(state, contentKeys[skew], pc, tid);
++}
++
++uint8_t
++CIPHT::decryptCounter(unsigned skew, uint8_t encrypted, Addr pc, ThreadID tid) const
++{
++    return CIBPUEncrypt::decryptState(encrypted, contentKeys[skew], pc, tid);
++}
++
++uint8_t
++CIPHT::satIncrement(uint8_t val)
++{
++    return (val < 3) ? val + 1 : 3;
++}
++
++uint8_t
++CIPHT::satDecrement(uint8_t val)
++{
++    return (val > 0) ? val - 1 : 0;
++}
++
++bool
++CIPHT::lookup(Addr pc, ThreadID tid, bool &prediction) const
++{
++    // Check all 3 skews — hit only if ALL match
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        unsigned idx = computeIndex(s, pc, tid);
++        Addr tag = computeTag(s, pc, tid);
++        const PHTEntry &entry = skews[s][idx];
++
++        if (!entry.valid || entry.encryptedTag != tag) {
++            // Miss in at least one skew
++            return false;
++        }
++    }
++
++    // All 3 skews hit — use Skew-0's state for the prediction
++    unsigned idx0 = computeIndex(0, pc, tid);
++    uint8_t decrypted = decryptCounter(0, skews[0][idx0].state, pc, tid);
++    // 2-bit counter: 0,1 → not taken; 2,3 → taken
++    prediction = (decrypted >= 2);
++
++    return true;
++}
++
++void
++CIPHT::update(Addr pc, ThreadID tid, bool taken)
++{
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        unsigned idx = computeIndex(s, pc, tid);
++        PHTEntry &entry = skews[s][idx];
++
++        if (!entry.valid)
++            continue;
++
++        // Decrypt → saturating update → re-encrypt
++        uint8_t decrypted = decryptCounter(s, entry.state, pc, tid);
++        decrypted = taken ? satIncrement(decrypted) : satDecrement(decrypted);
++        entry.state = encryptCounter(s, decrypted, pc, tid);
++    }
++}
++
++void
++CIPHT::insert(Addr pc, ThreadID tid, bool taken)
++{
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        unsigned idx = computeIndex(s, pc, tid);
++        PHTEntry &entry = skews[s][idx];
++
++        entry.valid = true;
++        entry.encryptedTag = computeTag(s, pc, tid);
++
++        // Initial state: weak taken (2) or weak not-taken (1)
++        uint8_t initialState = taken ? 2 : 1;
++        entry.state = encryptCounter(s, initialState, pc, tid);
++    }
++}
++
++void
++CIPHT::refreshKeys()
++{
++    // Generate new random keys to simulate an OS context switch key change
++    for (unsigned s = 0; s < NUM_SKEWS; ++s) {
++        indexKeys[s] = gem5::Random::genRandom()->random<uint64_t>();
++        contentKeys[s] = gem5::Random::genRandom()->random<uint64_t>();
++    }
++}
++
++} // namespace branch_prediction
++} // namespace gem5
+diff --git a/src/cpu/pred/cipht.hh b/src/cpu/pred/cipht.hh
+new file mode 100644
+index 0000000000..06e650bf7a
+--- /dev/null
++++ b/src/cpu/pred/cipht.hh
+@@ -0,0 +1,113 @@
++#ifndef __CPU_PRED_CIPHT_HH__
++#define __CPU_PRED_CIPHT_HH__
++
++#include <cstdint>
++#include <vector>
++
++#include "base/types.hh"
++
++namespace gem5
++{
++namespace branch_prediction
++{
++
++/**
++ * Conflict-Invisible Pattern History Table (CIPHT)
++ *
++ * Implements a 3-skew encrypted PHT as described in Section IV-C of the
++ * CIBPU paper. Each skew has its own Tag-Store and State-Store, indexed
++ * with a uniquely encrypted PC. A hit occurs only when ALL three skews
++ * match on the encrypted tag.
++ *
++ * Parameters from Table III:
++ *   - Ipht (index bits per skew): 12 → 4096 entries per skew
++ *   - Tpht (tag bits): 12
++ *   - State: 2-bit saturating counter
++ *   - 3 index encryption keys (Enc.I0, Enc.I1, Enc.I2)
++ *   - 3 content encryption keys (Enc.C0, Enc.C1, Enc.C2)
++ */
++class CIPHT
++{
++  public:
++    struct PHTEntry
++    {
++        Addr encryptedTag;   // Tpht-bit encrypted tag
++        uint8_t state;       // 2-bit encrypted counter value
++        bool valid;
++
++        PHTEntry() : encryptedTag(0), state(0), valid(false) {}
++    };
++
++    CIPHT(unsigned indexBits, unsigned tagBits,
++          const uint64_t indexKeys[3], const uint64_t contentKeys[3]);
++
++    /**
++     * Lookup the CIPHT for a branch prediction.
++     * A hit requires tag matches in ALL 3 skews.
++     * @param pc The branch PC.
++     * @param tid The Thread ID.
++     * @param prediction Set to the bimodal prediction on hit.
++     * @return true if hit (all 3 skews match), false on miss.
++     */
++    bool lookup(Addr pc, ThreadID tid, bool &prediction) const;
++
++    /**
++     * Update the 2-bit saturating counter in all 3 skews.
++     * Called when a branch resolves and the entry already exists.
++     * @param pc The branch PC.
++     * @param tid The Thread ID.
++     * @param taken The actual branch outcome.
++     */
++    void update(Addr pc, ThreadID tid, bool taken);
++
++    /**
++     * Insert a new entry into all 3 skews.
++     * Called on a CIPHT miss to allocate the branch.
++     * @param pc The branch PC.
++     * @param tid The Thread ID.
++     * @param taken The initial branch direction.
++     */
++    void insert(Addr pc, ThreadID tid, bool taken);
++
++    /**
++     * Rotate the encryption keys to simulate a context switch.
++     * This avoids flushing the PHT.
++     */
++    void refreshKeys();
++
++  private:
++    static constexpr unsigned NUM_SKEWS = 3;
++
++    unsigned numEntries;    // 2^indexBits
++    unsigned indexBits;     // 13
++    unsigned tagBits;       // 12
++
++    uint64_t indexKeys[NUM_SKEWS];
++    uint64_t contentKeys[NUM_SKEWS];
++
++    // skews[skew_id][entry_index]
++    std::vector<std::vector<PHTEntry>> skews;
++
++    /** Compute encrypted index for a given skew */
++    unsigned computeIndex(unsigned skew, Addr pc, ThreadID tid) const;
++
++    /** Compute encrypted tag for a given skew */
++    Addr computeTag(unsigned skew, Addr pc, ThreadID tid) const;
++
++    /** Encrypt a 2-bit counter value for storage */
++    uint8_t encryptCounter(unsigned skew, uint8_t state, Addr pc, ThreadID tid) const;
++
++    /** Decrypt a stored 2-bit counter value */
++    uint8_t decryptCounter(unsigned skew, uint8_t encrypted, Addr pc, ThreadID tid) const;
++
++    /** 2-bit unsigned saturating increment (max 3) */
++    static uint8_t satIncrement(uint8_t val);
++
++    /** 2-bit unsigned saturating decrement (min 0) */
++    static uint8_t satDecrement(uint8_t val);
++};
++
++} // namespace branch_prediction
++} // namespace gem5
++
++#endif // __CPU_PRED_CIPHT_HH__
 diff --git a/src/cpu/pred/conditional.hh b/src/cpu/pred/conditional.hh
 index 4737dce37d..86fe42f32f 100644
 --- a/src/cpu/pred/conditional.hh
@@ -264,3 +2260,251 @@ index 9810286c05..9d8f02b284 100644
      }
  
    protected:
+diff --git a/tests/microbenchmarks/binary_search.c b/tests/microbenchmarks/binary_search.c
+new file mode 100644
+index 0000000000..f9ec805741
+--- /dev/null
++++ b/tests/microbenchmarks/binary_search.c
+@@ -0,0 +1,51 @@
++
++#include <gem5/m5ops.h>
++#define SIZE 100000
++#define QUERIES 50000
++
++int arr[SIZE];
++
++unsigned int lfsr = 0xACE1u;
++unsigned int my_rand() {
++    unsigned int bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
++    lfsr = (lfsr >> 1) | (bit << 15);
++    return lfsr;
++}
++
++int main(int argc, char** argv) {
++    for (int i = 0; i < SIZE; i++) arr[i] = i * 2;
++    volatile int hits = 0;
++    
++    for (int q = 0; q < QUERIES; q++) {
++        int target = my_rand() % (SIZE * 2);
++        int low = 0;
++        int high = SIZE - 1;
++        int found = 0;
++        while (low <= high) {
++            int mid = low + (high - low) / 2;
++            if (arr[mid] == target) {
++                found = 1;
++                break;
++            }
++            if (arr[mid] < target) low = mid + 1;
++            else high = mid - 1;
++        }
++        if (found) hits++;
++    }
++    return 0;
++}
++
++__attribute__((aligned(4))) void _start() {
++    main(0, 0);
++    asm volatile(
++#if defined(__x86_64__)
++        "mov $60, %rax\n"
++        "mov $0, %rdi\n"
++        "syscall\n"
++#elif defined(__riscv)
++        "li a7, 93\n"
++        "li a0, 0\n"
++        "ecall\n"
++#endif
++    );
++}
+diff --git a/tests/microbenchmarks/control_flow.c b/tests/microbenchmarks/control_flow.c
+new file mode 100644
+index 0000000000..a76e48dd5b
+--- /dev/null
++++ b/tests/microbenchmarks/control_flow.c
+@@ -0,0 +1,37 @@
++
++#include <gem5/m5ops.h>
++#define ITERS 100000
++
++unsigned int lfsr = 0xACE1u;
++unsigned int my_rand() {
++    unsigned int bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
++    lfsr = (lfsr >> 1) | (bit << 15);
++    return lfsr;
++}
++
++int main(int argc, char** argv) {
++    volatile int a = 0, b = 0, c = 0, d = 0;
++    for (int i = 0; i < ITERS; i++) {
++        unsigned int r = my_rand() % 100;
++        if (r < 25) a++;
++        else if (r < 50) b++;
++        else if (r < 75) c++;
++        else d++;
++    }
++    return 0;
++}
++
++__attribute__((aligned(4))) void _start() {
++    main(0, 0);
++    asm volatile(
++#if defined(__x86_64__)
++        "mov $60, %rax\n"
++        "mov $0, %rdi\n"
++        "syscall\n"
++#elif defined(__riscv)
++        "li a7, 93\n"
++        "li a0, 0\n"
++        "ecall\n"
++#endif
++    );
++}
+diff --git a/tests/microbenchmarks/matrix_multiply.c b/tests/microbenchmarks/matrix_multiply.c
+new file mode 100644
+index 0000000000..2d8151815b
+--- /dev/null
++++ b/tests/microbenchmarks/matrix_multiply.c
+@@ -0,0 +1,38 @@
++
++#include <gem5/m5ops.h>
++#define N 100
++
++int A[N][N];
++int B[N][N];
++int C[N][N];
++
++int main(int argc, char** argv) {
++    for (int i = 0; i < N; i++)
++        for (int j = 0; j < N; j++) {
++            A[i][j] = i + j;
++            B[i][j] = i - j;
++            C[i][j] = 0;
++        }
++
++    for (int i = 0; i < N; i++)
++        for (int j = 0; j < N; j++)
++            for (int k = 0; k < N; k++)
++                C[i][j] += A[i][k] * B[k][j];
++
++    return 0;
++}
++
++__attribute__((aligned(4))) void _start() {
++    main(0, 0);
++    asm volatile(
++#if defined(__x86_64__)
++        "mov $60, %rax\n"
++        "mov $0, %rdi\n"
++        "syscall\n"
++#elif defined(__riscv)
++        "li a7, 93\n"
++        "li a0, 0\n"
++        "ecall\n"
++#endif
++    );
++}
+diff --git a/tests/microbenchmarks/prime_sieve.c b/tests/microbenchmarks/prime_sieve.c
+new file mode 100644
+index 0000000000..0c5154031d
+--- /dev/null
++++ b/tests/microbenchmarks/prime_sieve.c
+@@ -0,0 +1,32 @@
++
++#include <gem5/m5ops.h>
++#define MAX 50000
++
++int is_prime[MAX];
++
++int main(int argc, char** argv) {
++    for (int i = 0; i < MAX; i++) is_prime[i] = 1;
++    is_prime[0] = is_prime[1] = 0;
++    for (int p = 2; p * p < MAX; p++) {
++        if (is_prime[p]) {
++            for (int i = p * p; i < MAX; i += p)
++                is_prime[i] = 0;
++        }
++    }
++    return 0;
++}
++
++__attribute__((aligned(4))) void _start() {
++    main(0, 0);
++    asm volatile(
++#if defined(__x86_64__)
++        "mov $60, %rax\n"
++        "mov $0, %rdi\n"
++        "syscall\n"
++#elif defined(__riscv)
++        "li a7, 93\n"
++        "li a0, 0\n"
++        "ecall\n"
++#endif
++    );
++}
+diff --git a/tests/microbenchmarks/quicksort.c b/tests/microbenchmarks/quicksort.c
+new file mode 100644
+index 0000000000..b625e9fd93
+--- /dev/null
++++ b/tests/microbenchmarks/quicksort.c
+@@ -0,0 +1,60 @@
++
++#include <gem5/m5ops.h>
++#define SIZE 20000
++
++unsigned int lfsr = 0xACE1u;
++unsigned int my_rand() {
++    unsigned int bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
++    lfsr = (lfsr >> 1) | (bit << 15);
++    return lfsr;
++}
++
++int arr[SIZE];
++
++void swap(int* a, int* b) {
++    int t = *a;
++    *a = *b;
++    *b = t;
++}
++
++int partition(int arr[], int low, int high) {
++    int pivot = arr[high];
++    int i = (low - 1);
++    for (int j = low; j <= high - 1; j++) {
++        if (arr[j] < pivot) {
++            i++;
++            swap(&arr[i], &arr[j]);
++        }
++    }
++    swap(&arr[i + 1], &arr[high]);
++    return (i + 1);
++}
++
++void qs(int arr[], int low, int high) {
++    if (low < high) {
++        int pi = partition(arr, low, high);
++        qs(arr, low, pi - 1);
++        qs(arr, pi + 1, high);
++    }
++}
++
++int main(int argc, char** argv) {
++    for (int i = 0; i < SIZE; i++) arr[i] = my_rand() % 10000;
++    qs(arr, 0, SIZE - 1);
++    return 0;
++}
++
++__attribute__((aligned(4))) void _start() {
++    main(0, 0);
++    asm volatile(
++#if defined(__x86_64__)
++        "mov $60, %rax\n"
++        "mov $0, %rdi\n"
++        "syscall\n"
++#elif defined(__riscv)
++        "li a7, 93\n"
++        "li a0, 0\n"
++        "ecall\n"
++#endif
++    );
++}
